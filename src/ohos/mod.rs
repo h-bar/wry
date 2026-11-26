@@ -96,13 +96,60 @@ mod cookie_ndk {
     }
   }
 
+  pub fn flush_cookies() {
+    save_cookie_async_best_effort();
+  }
+
+  fn fetch_cookie_v26(c_url: &CString) -> Option<String> {
+    type FetchV26Fn = unsafe extern "C" fn(
+      url: *const c_char,
+      incognito: bool,
+      include_http_only: bool,
+      include_partitioned_cookies: bool,
+      cookie_value: *mut *mut c_char,
+    ) -> i32;
+    static FN_ADDR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let addr = *FN_ADDR.get_or_init(|| {
+      let sym = unsafe {
+        dlsym(
+          std::ptr::null_mut(),
+          b"OH_ArkWebCookieManager_FetchCookieSync\0".as_ptr().cast(),
+        )
+      };
+      sym as usize
+    });
+    if addr == 0 {
+      return None;
+    }
+    let fetch: FetchV26Fn = unsafe { std::mem::transmute(addr) };
+    let mut raw: *mut c_char = std::ptr::null_mut();
+    let code = unsafe { fetch(c_url.as_ptr(), false, true, true, &mut raw) };
+    if code != ARKWEB_SUCCESS {
+      if !raw.is_null() {
+        unsafe { OH_ArkWeb_ReleaseString(raw) };
+      }
+      return None;
+    }
+    if raw.is_null() {
+      return Some(String::new());
+    }
+    let out = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+    unsafe { OH_ArkWeb_ReleaseString(raw) };
+    Some(out)
+  }
+
   pub fn fetch_cookie_sync(url: &str) -> Option<String> {
-    let api = api()?;
+    let api = api();
+    let c_url = CString::new(url).ok()?;
+    // Prefer API 26+ standalone function so first-party partitioned cookies (CHIPS) are included.
+    if let Some(out) = fetch_cookie_v26(&c_url) {
+      return Some(out);
+    }
+    let api = api?;
     if api.size < std::mem::offset_of!(ArkWebCookieManagerApi, fetch_cookie_sync) + std::mem::size_of::<usize>() {
       return None;
     }
     let fetch = api.fetch_cookie_sync?;
-    let c_url = CString::new(url).ok()?;
     let mut raw: *mut c_char = std::ptr::null_mut();
     let code = unsafe { fetch(c_url.as_ptr(), false, true, &mut raw) };
     if code != ARKWEB_SUCCESS {
@@ -119,7 +166,7 @@ mod cookie_ndk {
     Some(out)
   }
 
-  pub fn config_cookie_sync(url: &str, cookie_value: &str) -> std::result::Result<(), String> {
+  pub fn config_cookie_no_flush(url: &str, cookie_value: &str) -> std::result::Result<(), String> {
     let api = api().ok_or_else(|| "ArkWeb CookieManager NDK API unavailable".to_string())?;
     if api.size < std::mem::offset_of!(ArkWebCookieManagerApi, config_cookie_sync) + std::mem::size_of::<usize>() {
       return Err("ArkWeb CookieManager configCookieSync unavailable".to_string());
@@ -133,6 +180,11 @@ mod cookie_ndk {
     if code != ARKWEB_SUCCESS {
       return Err(format!("configCookieSync failed with code {code}"));
     }
+    Ok(())
+  }
+
+  pub fn config_cookie_sync(url: &str, cookie_value: &str) -> std::result::Result<(), String> {
+    config_cookie_no_flush(url, cookie_value)?;
     save_cookie_async_best_effort();
     Ok(())
   }
@@ -151,10 +203,11 @@ fn cookie_url_for(cookie: &Cookie<'_>, fallback_url: Option<&str>) -> Option<Str
       return Some(format!("https://{host}{path}"));
     }
   }
-  let url = fallback_url?;
-  let uri = url.parse::<Uri>().ok()?;
-  let host = uri.host()?;
-  Some(format!("https://{host}{path}"))
+  let parsed = crate::cookie_probe::parse_http_url(fallback_url?)?;
+  if !crate::cookie_probe::is_registrable_domain_candidate(&parsed.host) {
+    return None;
+  }
+  Some(format!("{}://{}{path}", parsed.scheme, parsed.host))
 }
 
 pub(crate) struct InnerWebView {
@@ -384,7 +437,17 @@ impl InnerWebView {
     let Some(url) = cookie_url_for(cookie, fallback.as_deref()) else {
       return Ok(());
     };
-    cookie_ndk::config_cookie_sync(&url, &cookie.to_string())
+    self.set_cookie_for_url(&url, cookie)
+  }
+
+  pub fn set_cookie_for_url(&self, url: &str, cookie: &Cookie<'_>) -> Result<()> {
+    let Some((target_url, line)) = crate::cookie_probe::format_set_cookie_for_url(url, cookie)
+    else {
+      return Err(Error::OpenHarmonyWebviewError(format!(
+        "Invalid cookie URL: {url}"
+      )));
+    };
+    cookie_ndk::config_cookie_sync(&target_url, &line)
       .map_err(|e| Error::OpenHarmonyWebviewError(format!("Failed to set cookie: {e}")))
   }
 
@@ -393,40 +456,40 @@ impl InnerWebView {
     let Some(url) = cookie_url_for(cookie, fallback.as_deref()) else {
       return Ok(());
     };
-    let path = cookie.path().unwrap_or("/");
-    let name = cookie.name();
-    let host_only =
-      format!("{name}=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path={path}");
-    cookie_ndk::config_cookie_sync(&url, &host_only)
-      .map_err(|e| Error::OpenHarmonyWebviewError(format!("Failed to delete cookie: {e}")))?;
-    if let Some(domain) = cookie.domain() {
-      let domain_scoped = format!(
-        "{name}=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path={path}; Domain={domain}"
-      );
-      let _ = cookie_ndk::config_cookie_sync(&url, &domain_scoped);
+    let names = vec![cookie.name().to_string()];
+    for (target_url, line) in crate::cookie_probe::deletion_directives_for_url(&url, &names) {
+      let _ = cookie_ndk::config_cookie_no_flush(&target_url, &line);
     }
+    cookie_ndk::flush_cookies();
     Ok(())
   }
 
-  pub fn cookies_for_url(&self, url: &str) -> Result<Vec<Cookie<'static>>> {
-    let raw = match cookie_ndk::fetch_cookie_sync(url) {
-      Some(s) => s,
-      None => self
-        .webview
-        .cookies_with_url(url)
-        .map_err(|e| Error::OpenHarmonyWebviewError(format!("Failed to get cookies: {}", e)))?,
+  pub fn delete_cookies_for_url(&self, url: &str) -> Result<()> {
+    let Some(raw) = self.fetch_raw_cookies(url) else {
+      return Ok(());
     };
-    let cookies_data: Vec<Cookie<'static>> = raw
-      .split(';')
-      .filter_map(|s| {
-        let s = s.trim();
-        if s.is_empty() {
-          return None;
-        }
-        Cookie::parse(s.to_string()).map(|c| c.into_owned()).ok()
-      })
+    let names: Vec<String> = crate::cookie_probe::parse_cookie_header(&raw)
+      .into_iter()
+      .map(|c| c.name().to_string())
       .collect();
-    Ok(cookies_data)
+    if names.is_empty() {
+      return Ok(());
+    }
+    for (target_url, line) in crate::cookie_probe::deletion_directives_for_url(url, &names) {
+      let _ = cookie_ndk::config_cookie_no_flush(&target_url, &line);
+    }
+    cookie_ndk::flush_cookies();
+    Ok(())
+  }
+
+  fn fetch_raw_cookies(&self, url: &str) -> Option<String> {
+    cookie_ndk::fetch_cookie_sync(url).or_else(|| self.webview.cookies_with_url(url).ok())
+  }
+
+  pub fn cookies_for_url(&self, url: &str) -> Result<Vec<Cookie<'static>>> {
+    crate::cookie_probe::cookies_for_url_with_probe(url, |u| self.fetch_raw_cookies(u)).ok_or_else(
+      || Error::OpenHarmonyWebviewError(format!("Failed to get cookies for {url}")),
+    )
   }
 
   pub fn reload(&self) -> Result<()> {

@@ -478,14 +478,76 @@ impl InnerWebView {
     rx.recv_timeout(MAIN_PIPE_TIMEOUT).map_err(Into::into)
   }
 
-  pub fn set_cookie(&self, #[allow(unused)] cookie: &cookie::Cookie<'_>) -> Result<()> {
-    // Unsupported
-    Ok(())
+  pub fn set_cookie(&self, cookie: &cookie::Cookie<'_>) -> Result<()> {
+    let Some(domain) = cookie.domain() else {
+      return Ok(());
+    };
+    let host = domain.trim_start_matches('.');
+    if host.is_empty() {
+      return Ok(());
+    }
+    let path = cookie.path().unwrap_or("/");
+    let url = format!(
+      "https://{host}{}",
+      if path.starts_with('/') {
+        std::borrow::Cow::Borrowed(path)
+      } else {
+        std::borrow::Cow::Owned(format!("/{path}"))
+      }
+    );
+    self.set_cookie_for_url(&url, cookie)
   }
 
-  pub fn delete_cookie(&self, #[allow(unused)] cookie: &cookie::Cookie<'_>) -> Result<()> {
-    // Unsupported
-    Ok(())
+  pub fn set_cookie_for_url(&self, url: &str, cookie: &cookie::Cookie<'_>) -> Result<()> {
+    let Some((target_url, line)) = crate::cookie_probe::format_set_cookie_for_url(url, cookie)
+    else {
+      return Ok(());
+    };
+    let (tx, rx) = bounded(1);
+    MainPipe::send(
+      self.activity_id,
+      WebViewMessage::SetCookie(tx, target_url, line),
+    );
+    rx.recv_timeout(MAIN_PIPE_TIMEOUT)?
+  }
+
+  pub fn delete_cookie(&self, cookie: &cookie::Cookie<'_>) -> Result<()> {
+    let Some(domain) = cookie.domain() else {
+      return Ok(());
+    };
+    let host = domain.trim_start_matches('.');
+    if host.is_empty() {
+      return Ok(());
+    }
+    let path = cookie.path().unwrap_or("/");
+    let url = format!(
+      "https://{host}{}",
+      if path.starts_with('/') {
+        std::borrow::Cow::Borrowed(path)
+      } else {
+        std::borrow::Cow::Owned(format!("/{path}"))
+      }
+    );
+    let directives =
+      crate::cookie_probe::deletion_directives_for_url(&url, &[cookie.name().to_string()]);
+    if directives.is_empty() {
+      return Ok(());
+    }
+    let (tx, rx) = bounded(1);
+    MainPipe::send(
+      self.activity_id,
+      WebViewMessage::SetCookiesBatch(tx, directives),
+    );
+    rx.recv_timeout(MAIN_PIPE_TIMEOUT)?
+  }
+
+  pub fn delete_cookies_for_url(&self, url: &str) -> Result<()> {
+    let (tx, rx) = bounded(1);
+    MainPipe::send(
+      self.activity_id,
+      WebViewMessage::DeleteCookiesForUrl(tx, url.to_string()),
+    );
+    rx.recv_timeout(MAIN_PIPE_TIMEOUT)?
   }
 
   pub fn cookies(&self) -> Result<Vec<cookie::Cookie<'static>>> {
