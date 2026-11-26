@@ -342,6 +342,9 @@
 // #[macro_use]
 // extern crate objc;
 
+#[cfg(any(target_os = "android", target_env = "ohos", test))]
+#[cfg_attr(not(any(target_os = "android", target_env = "ohos")), allow(dead_code))]
+mod cookie_probe;
 #[cfg(any(target_os = "windows", target_os = "android", test))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod custom_protocol_workaround;
@@ -2213,21 +2216,23 @@ impl WebView {
   }
 
   /// Set a cookie for the webview.
-  ///
-  /// ## Platform-specific
-  ///
-  /// - **Android**: Not supported.
   pub fn set_cookie(&self, cookie: &cookie::Cookie<'_>) -> Result<()> {
     self.webview.set_cookie(cookie)
   }
 
+  /// Set a cookie scoped to a specific URL (preserving host-only semantics when `cookie.domain()` is `None`).
+  pub fn set_cookie_for_url(&self, url: &str, cookie: &cookie::Cookie<'_>) -> Result<()> {
+    self.webview.set_cookie_for_url(url, cookie)
+  }
+
   /// Delete a cookie for the webview.
-  ///
-  /// ## Platform-specific
-  ///
-  /// - **Android**: Not supported.
   pub fn delete_cookie(&self, cookie: &cookie::Cookie<'_>) -> Result<()> {
     self.webview.delete_cookie(cookie)
+  }
+
+  /// Delete all cookies sent to `url` (both host-only and parent-domain-scoped).
+  pub fn delete_cookies_for_url(&self, url: &str) -> Result<()> {
+    self.webview.delete_cookies_for_url(url)
   }
 
   /// Open the web inspector which is usually called dev tool.

@@ -472,34 +472,42 @@ impl<'a> MainPipe<'a> {
         }
       }
       WebViewMessage::GetCookies(tx, url) => {
-        if let Some(webview) = get_webview(activity_id) {
-          let url = self.env.new_string(url)?;
-          let cookies = self
-            .env
-            .call_method(
-              webview,
-              "getCookies",
-              "(Ljava/lang/String;)Ljava/lang/String;",
-              &[(&url).into()],
-            )
-            .and_then(|v| v.l())
-            .and_then(|s| {
-              let s = JString::from(s);
-              self
-                .env
-                .get_string(&s)
-                .map(|v| v.to_string_lossy().to_string())
-            })
-            .unwrap_or_default();
-
-          tx.send(
-            cookies
-              .split("; ")
-              .flat_map(|c| cookie::Cookie::parse(c.to_string()))
-              .collect(),
-          )
-          .unwrap();
-        }
+        let out = crate::cookie_probe::cookies_for_url_with_probe(&url, |u| {
+          cookie_manager_get(&mut self.env, u).ok()
+        })
+        .unwrap_or_default();
+        let _ = tx.send(out);
+      }
+      WebViewMessage::SetCookie(tx, url, value) => {
+        let res = cookie_manager_set(&mut self.env, &url, &value)
+          .and_then(|()| cookie_manager_flush(&mut self.env))
+          .map_err(Error::from);
+        let _ = tx.send(res);
+      }
+      WebViewMessage::SetCookiesBatch(tx, directives) => {
+        let res = (|| -> JniResult<()> {
+          for (u, v) in &directives {
+            cookie_manager_set(&mut self.env, u, v)?;
+          }
+          cookie_manager_flush(&mut self.env)
+        })()
+        .map_err(Error::from);
+        let _ = tx.send(res);
+      }
+      WebViewMessage::DeleteCookiesForUrl(tx, url) => {
+        let res = (|| -> JniResult<()> {
+          let raw = cookie_manager_get(&mut self.env, &url)?;
+          let names: Vec<String> = crate::cookie_probe::parse_cookie_header(&raw)
+            .into_iter()
+            .map(|c| c.name().to_string())
+            .collect();
+          for (u, v) in crate::cookie_probe::deletion_directives_for_url(&url, &names) {
+            cookie_manager_set(&mut self.env, &u, &v)?;
+          }
+          cookie_manager_flush(&mut self.env)
+        })()
+        .map_err(Error::from);
+        let _ = tx.send(res);
       }
       WebViewMessage::OnDestroy {
         activity_id,
@@ -596,6 +604,54 @@ fn set_background_color<'a>(
   Ok(())
 }
 
+fn cookie_manager_instance<'a>(env: &mut JNIEnv<'a>) -> JniResult<JObject<'a>> {
+  env
+    .call_static_method(
+      "android/webkit/CookieManager",
+      "getInstance",
+      "()Landroid/webkit/CookieManager;",
+      &[],
+    )?
+    .l()
+}
+
+fn cookie_manager_get(env: &mut JNIEnv<'_>, url: &str) -> JniResult<String> {
+  let cm = cookie_manager_instance(env)?;
+  let jurl = env.new_string(url)?;
+  let val = env
+    .call_method(
+      cm,
+      "getCookie",
+      "(Ljava/lang/String;)Ljava/lang/String;",
+      &[(&jurl).into()],
+    )?
+    .l()?;
+  if val.is_null() {
+    return Ok(String::new());
+  }
+  let s = JString::from(val);
+  Ok(env.get_string(&s)?.to_string_lossy().into_owned())
+}
+
+fn cookie_manager_set(env: &mut JNIEnv<'_>, url: &str, value: &str) -> JniResult<()> {
+  let cm = cookie_manager_instance(env)?;
+  let jurl = env.new_string(url)?;
+  let jval = env.new_string(value)?;
+  env.call_method(
+    cm,
+    "setCookie",
+    "(Ljava/lang/String;Ljava/lang/String;)V",
+    &[(&jurl).into(), (&jval).into()],
+  )?;
+  Ok(())
+}
+
+fn cookie_manager_flush(env: &mut JNIEnv<'_>) -> JniResult<()> {
+  let cm = cookie_manager_instance(env)?;
+  env.call_method(cm, "flush", "()V", &[])?;
+  Ok(())
+}
+
 pub(crate) enum WebViewMessage {
   CreateWebView(CreateWebViewAttributes),
   Eval(String, Option<EvalCallback>),
@@ -603,6 +659,9 @@ pub(crate) enum WebViewMessage {
   GetWebViewVersion(Sender<Result<String, Error>>),
   GetUrl(Sender<String>),
   GetCookies(Sender<Vec<cookie::Cookie<'static>>>, String),
+  SetCookie(Sender<Result<(), Error>>, String, String),
+  SetCookiesBatch(Sender<Result<(), Error>>, Vec<(String, String)>),
+  DeleteCookiesForUrl(Sender<Result<(), Error>>, String),
   Jni(Box<dyn FnOnce(&mut JNIEnv, &JObject, &JObject) + Send>),
   LoadUrl(String, Option<http::HeaderMap>),
   LoadHtml(String),

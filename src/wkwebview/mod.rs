@@ -1376,6 +1376,38 @@ impl InnerWebView {
     }
   }
 
+  pub fn set_cookie_for_url(&self, url: &str, cookie: &cookie::Cookie<'_>) -> Result<()> {
+    let parsed = url::Url::parse(url)?;
+    let mut c = cookie.clone().into_owned();
+    if c.domain().is_none() {
+      if let Some(host) = parsed.host_str() {
+        c.set_domain(host.to_string());
+      }
+    }
+    if c.path().is_none() {
+      c.set_path("/");
+    }
+    self.set_cookie(&c)
+  }
+
+  pub fn delete_cookies_for_url(&self, url: &str) -> Result<()> {
+    let parsed = url::Url::parse(url)?;
+    let Some(host) = parsed.host_str() else {
+      return Ok(());
+    };
+    let host_lc = host.to_ascii_lowercase();
+    for c in self.cookies()? {
+      let matches = c.domain().is_some_and(|d| {
+        let d = d.trim_start_matches('.').to_ascii_lowercase();
+        host_lc == d || host_lc.ends_with(&format!(".{d}"))
+      });
+      if matches {
+        self.delete_cookie(&c)?;
+      }
+    }
+    Ok(())
+  }
+
   pub fn delete_cookie(&self, cookie: &cookie::Cookie<'_>) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
 
