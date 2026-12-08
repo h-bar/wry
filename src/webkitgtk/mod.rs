@@ -1262,6 +1262,10 @@ impl InnerWebView {
     Ok(())
   }
 
+  pub fn flush_cookies(&self) -> Result<()> {
+    Ok(())
+  }
+
   pub fn delete_cookie(&self, cookie: &cookie::Cookie<'_>) -> Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     if let Some(cookies_manager) = self

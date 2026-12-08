@@ -554,6 +554,10 @@ impl InnerWebView {
     Ok(Vec::new())
   }
 
+  pub fn flush_cookies(&self) -> Result<()> {
+    Ok(())
+  }
+
   pub fn bounds(&self) -> Result<crate::Rect> {
     Ok(crate::Rect::default())
   }

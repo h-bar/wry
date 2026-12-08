@@ -100,6 +100,23 @@ mod cookie_ndk {
     save_cookie_async_best_effort();
   }
 
+  /// Synchronously flushes ArkWeb's cookie store on API 20+, falling back to async flush on older runtimes.
+  pub fn flush_cookies_sync() {
+    type SaveSyncFn = unsafe extern "C" fn() -> i32;
+    let sym = unsafe {
+      dlsym(
+        std::ptr::null_mut(),
+        b"OH_ArkWebCookieManager_SaveCookieSync\0".as_ptr().cast(),
+      )
+    };
+    if !sym.is_null() {
+      let save: SaveSyncFn = unsafe { std::mem::transmute(sym) };
+      let _ = unsafe { save() };
+    } else {
+      save_cookie_async_best_effort();
+    }
+  }
+
   fn fetch_cookie_v26(c_url: &CString) -> Option<String> {
     type FetchV26Fn = unsafe extern "C" fn(
       url: *const c_char,
@@ -479,6 +496,11 @@ impl InnerWebView {
       let _ = cookie_ndk::config_cookie_no_flush(&target_url, &line);
     }
     cookie_ndk::flush_cookies();
+    Ok(())
+  }
+
+  pub fn flush_cookies(&self) -> Result<()> {
+    cookie_ndk::flush_cookies_sync();
     Ok(())
   }
 

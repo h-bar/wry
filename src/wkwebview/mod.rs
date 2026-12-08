@@ -1308,8 +1308,16 @@ impl InnerWebView {
   pub fn cookies_for_url(&self, url: &str) -> Result<Vec<cookie::Cookie<'static>>> {
     let url = url::Url::parse(url)?;
 
-    self.cookies().map(|cookies| {
-      cookies.into_iter().filter(|cookie: &cookie::Cookie| {
+    self.cookies().map(|cookies| Self::filter_cookies_for_url(cookies, &url))
+  }
+
+  fn filter_cookies_for_url(
+    cookies: Vec<cookie::Cookie<'static>>,
+    url: &url::Url,
+  ) -> Vec<cookie::Cookie<'static>> {
+    cookies
+      .into_iter()
+      .filter(|cookie: &cookie::Cookie| {
         let secure = cookie.secure().unwrap_or_default();
         // domain is the same
         cookie.domain() == url.domain()
@@ -1325,8 +1333,194 @@ impl InnerWebView {
             // or cookie is not secure
             (!secure)
           )
-      }).collect()
-    })
+      })
+      .collect()
+  }
+
+  fn cookie_matches_host(cookie_domain: &str, host: &str) -> bool {
+    let d = cookie_domain.trim_start_matches('.').to_ascii_lowercase();
+    let h = host.to_ascii_lowercase();
+    !d.is_empty()
+      && !h.is_empty()
+      && (h == d || h.ends_with(&format!(".{d}")) || d.ends_with(&format!(".{h}")))
+  }
+
+  /// Non-blocking version of [`Self::cookies`]: invokes `done` from WebKit's completion handler
+  /// without spinning the main run loop. Must be called on the main thread.
+  pub fn cookies_async(
+    &self,
+    done: impl FnOnce(Result<Vec<cookie::Cookie<'static>>>) + 'static,
+  ) {
+    let done = std::cell::RefCell::new(Some(done));
+    unsafe {
+      self
+        .data_store
+        .httpCookieStore()
+        .getAllCookies(&block2::RcBlock::new(
+          move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+            let cookies = cookies
+              .as_ref()
+              .to_vec()
+              .into_iter()
+              .map(|cookie| Self::cookie_from_wkwebview(&cookie))
+              .collect();
+            if let Some(done) = done.borrow_mut().take() {
+              done(Ok(cookies));
+            }
+          },
+        ));
+    }
+  }
+
+  /// Non-blocking version of [`Self::cookies_for_url`]. Must be called on the main thread.
+  pub fn cookies_for_url_async(
+    &self,
+    url: &str,
+    done: impl FnOnce(Result<Vec<cookie::Cookie<'static>>>) + 'static,
+  ) {
+    let parsed = match url::Url::parse(url) {
+      Ok(u) => u,
+      Err(e) => {
+        done(Err(e.into()));
+        return;
+      }
+    };
+    self.cookies_async(move |res| {
+      done(res.map(|cookies| Self::filter_cookies_for_url(cookies, &parsed)));
+    });
+  }
+
+  /// Non-blocking version of [`Self::set_cookie`]. Must be called on the main thread.
+  pub fn set_cookie_async(
+    &self,
+    cookie: &cookie::Cookie<'_>,
+    done: impl FnOnce(Result<()>) + 'static,
+  ) {
+    let done = std::cell::RefCell::new(Some(done));
+    unsafe {
+      let wkwebview_cookie = Self::cookie_into_wkwebview(cookie);
+      self
+        .data_store
+        .httpCookieStore()
+        .setCookie_completionHandler(
+          &wkwebview_cookie,
+          Some(&block2::RcBlock::new(move || {
+            if let Some(done) = done.borrow_mut().take() {
+              done(Ok(()));
+            }
+          })),
+        );
+    }
+  }
+
+  /// Non-blocking version of [`Self::set_cookie_for_url`]. Must be called on the main thread.
+  pub fn set_cookie_for_url_async(
+    &self,
+    url: &str,
+    cookie: &cookie::Cookie<'_>,
+    done: impl FnOnce(Result<()>) + 'static,
+  ) {
+    let parsed = match url::Url::parse(url) {
+      Ok(u) => u,
+      Err(e) => {
+        done(Err(e.into()));
+        return;
+      }
+    };
+    let mut c = cookie.clone().into_owned();
+    if c.domain().is_none() {
+      if let Some(host) = parsed.host_str() {
+        c.set_domain(host.to_string());
+      }
+    }
+    if c.path().is_none() {
+      c.set_path("/");
+    }
+    self.set_cookie_async(&c, done);
+  }
+
+  /// Non-blocking version of [`Self::delete_cookie`]. Must be called on the main thread.
+  pub fn delete_cookie_async(
+    &self,
+    cookie: &cookie::Cookie<'_>,
+    done: impl FnOnce(Result<()>) + 'static,
+  ) {
+    let done = std::cell::RefCell::new(Some(done));
+    unsafe {
+      let wkwebview_cookie = Self::cookie_into_wkwebview(cookie);
+      self
+        .data_store
+        .httpCookieStore()
+        .deleteCookie_completionHandler(
+          &wkwebview_cookie,
+          Some(&block2::RcBlock::new(move || {
+            if let Some(done) = done.borrow_mut().take() {
+              done(Ok(()));
+            }
+          })),
+        );
+    }
+  }
+
+  /// Non-blocking version of [`Self::delete_cookies_for_url`]: deletes cookies matching `url`'s
+  /// host, its parent domains, or its subdomains without spinning the main run loop.
+  pub fn delete_cookies_for_url_async(
+    &self,
+    url: &str,
+    done: impl FnOnce(Result<()>) + 'static,
+  ) {
+    let parsed = match url::Url::parse(url) {
+      Ok(u) => u,
+      Err(e) => {
+        done(Err(e.into()));
+        return;
+      }
+    };
+    let Some(host) = parsed.host_str().map(str::to_string) else {
+      done(Ok(()));
+      return;
+    };
+    let done = std::rc::Rc::new(std::cell::RefCell::new(Some(done)));
+    unsafe {
+      let cookie_store = self.data_store.httpCookieStore();
+      let target = cookie_store.clone();
+      cookie_store.getAllCookies(&block2::RcBlock::new(
+        move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+          let doomed: Vec<_> = cookies
+            .as_ref()
+            .to_vec()
+            .into_iter()
+            .filter(|c| Self::cookie_matches_host(&c.domain().to_string(), &host))
+            .collect();
+          if doomed.is_empty() {
+            if let Some(done) = done.borrow_mut().take() {
+              done(Ok(()));
+            }
+            return;
+          }
+          let left = std::rc::Rc::new(std::cell::Cell::new(doomed.len()));
+          for c in doomed {
+            let left = left.clone();
+            let done = done.clone();
+            target.deleteCookie_completionHandler(
+              &c,
+              Some(&block2::RcBlock::new(move || {
+                left.set(left.get() - 1);
+                if left.get() == 0 {
+                  if let Some(done) = done.borrow_mut().take() {
+                    done(Ok(()));
+                  }
+                }
+              })),
+            );
+          }
+        },
+      ));
+    }
+  }
+
+  pub fn flush_cookies(&self) -> Result<()> {
+    Ok(())
   }
 
   pub fn cookies(&self) -> Result<Vec<cookie::Cookie<'static>>> {
@@ -1395,13 +1589,11 @@ impl InnerWebView {
     let Some(host) = parsed.host_str() else {
       return Ok(());
     };
-    let host_lc = host.to_ascii_lowercase();
     for c in self.cookies()? {
-      let matches = c.domain().is_some_and(|d| {
-        let d = d.trim_start_matches('.').to_ascii_lowercase();
-        host_lc == d || host_lc.ends_with(&format!(".{d}"))
-      });
-      if matches {
+      if c
+        .domain()
+        .is_some_and(|d| Self::cookie_matches_host(d, host))
+      {
         self.delete_cookie(&c)?;
       }
     }

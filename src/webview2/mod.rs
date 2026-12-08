@@ -1933,6 +1933,10 @@ impl InnerWebView {
     Ok(())
   }
 
+  pub fn flush_cookies(&self) -> Result<()> {
+    Ok(())
+  }
+
   pub fn delete_cookie(&self, cookie: &cookie::Cookie<'_>) -> Result<()> {
     let webview = self.webview.cast::<ICoreWebView2_2>()?;
     unsafe {

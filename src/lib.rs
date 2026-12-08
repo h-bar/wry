@@ -2235,6 +2235,71 @@ impl WebView {
     self.webview.delete_cookies_for_url(url)
   }
 
+  /// Flush pending cookie changes to persistent storage when supported by the platform WebView.
+  pub fn flush_cookies(&self) -> Result<()> {
+    self.webview.flush_cookies()
+  }
+
+  /// Non-blocking version of [`Self::cookies`] for Apple WKWebView (does not spin the main run loop).
+  #[cfg(target_vendor = "apple")]
+  pub fn cookies_async(
+    &self,
+    done: impl FnOnce(Result<Vec<cookie::Cookie<'static>>>) + 'static,
+  ) {
+    self.webview.cookies_async(done)
+  }
+
+  /// Non-blocking version of [`Self::cookies_for_url`] for Apple WKWebView.
+  #[cfg(target_vendor = "apple")]
+  pub fn cookies_for_url_async(
+    &self,
+    url: &str,
+    done: impl FnOnce(Result<Vec<cookie::Cookie<'static>>>) + 'static,
+  ) {
+    self.webview.cookies_for_url_async(url, done)
+  }
+
+  /// Non-blocking version of [`Self::set_cookie`] for Apple WKWebView.
+  #[cfg(target_vendor = "apple")]
+  pub fn set_cookie_async(
+    &self,
+    cookie: &cookie::Cookie<'_>,
+    done: impl FnOnce(Result<()>) + 'static,
+  ) {
+    self.webview.set_cookie_async(cookie, done)
+  }
+
+  /// Non-blocking version of [`Self::set_cookie_for_url`] for Apple WKWebView.
+  #[cfg(target_vendor = "apple")]
+  pub fn set_cookie_for_url_async(
+    &self,
+    url: &str,
+    cookie: &cookie::Cookie<'_>,
+    done: impl FnOnce(Result<()>) + 'static,
+  ) {
+    self.webview.set_cookie_for_url_async(url, cookie, done)
+  }
+
+  /// Non-blocking version of [`Self::delete_cookie`] for Apple WKWebView.
+  #[cfg(target_vendor = "apple")]
+  pub fn delete_cookie_async(
+    &self,
+    cookie: &cookie::Cookie<'_>,
+    done: impl FnOnce(Result<()>) + 'static,
+  ) {
+    self.webview.delete_cookie_async(cookie, done)
+  }
+
+  /// Non-blocking version of [`Self::delete_cookies_for_url`] for Apple WKWebView.
+  #[cfg(target_vendor = "apple")]
+  pub fn delete_cookies_for_url_async(
+    &self,
+    url: &str,
+    done: impl FnOnce(Result<()>) + 'static,
+  ) {
+    self.webview.delete_cookies_for_url_async(url, done)
+  }
+
   /// Open the web inspector which is usually called dev tool.
   ///
   /// ## Platform-specific
